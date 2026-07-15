@@ -1,0 +1,78 @@
+name: caliber
+description: "Caliber — a precision GPS speedometer."
+publish_to: 'none'
+
+# Caliber is the Smart Measure speedometer, lifted out into its own single-purpose
+# app: one instrument, done properly. Versioning notes are the standard Flutter ones.
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.12.2
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  cupertino_icons: ^1.0.8
+  flutter_riverpod: ^3.3.2
+
+  # Speed comes from the GNSS receiver's own Doppler solution. See location_provider.
+  geolocator: ^14.0.0
+
+  # A speedometer that lets the screen time out mid-drive is not a speedometer.
+  # Held only while the speed screen is on top, never app-wide.
+  wakelock_plus: ^1.2.8
+
+  # Saved trips.
+  shared_preferences: ^2.5.0
+
+  # Picture-in-Picture: float the dial in a small always-on-top window while the
+  # driver uses Maps or anything else. Android only — iOS restricts PiP to video.
+  simple_pip_mode: ^1.1.0
+
+  # Only for the one-time "ignore battery optimisation" prompt, so Samsung does not
+  # freeze the location foreground service after a while in the background.
+  permission_handler: ^12.0.3
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+  flutter_launcher_icons: ^0.14.4
+
+flutter:
+  uses-material-design: true
+
+  # Bundled, not fetched at runtime. An instrument that renders in a fallback font
+  # because the network was down is not an instrument.
+  fonts:
+    - family: Inter
+      fonts:
+        - asset: assets/fonts/Inter-Regular.ttf
+          weight: 400
+        - asset: assets/fonts/Inter-Medium.ttf
+          weight: 500
+        - asset: assets/fonts/Inter-SemiBold.ttf
+          weight: 600
+        - asset: assets/fonts/Inter-Bold.ttf
+          weight: 700
+
+    # Readouts only. Monospaced digits are a correctness feature here: a live speed
+    # ticking 68 -> 71 must not reflow the number under the driver's eye.
+    - family: JetBrainsMono
+      fonts:
+        - asset: assets/fonts/JetBrainsMono-Regular.ttf
+          weight: 400
+        - asset: assets/fonts/JetBrainsMono-Medium.ttf
+          weight: 500
+        - asset: assets/fonts/JetBrainsMono-Bold.ttf
+          weight: 700
+
+# Launcher icon generation. `dart run flutter_launcher_icons` reads this.
+flutter_launcher_icons:
+  android: true
+  ios: true
+  image_path: "assets/icon/caliber_icon.png"
+  adaptive_icon_background: "#FFFFFF"
+  adaptive_icon_foreground: "assets/icon/caliber_icon_fg.png"
+  remove_alpha_ios: true
