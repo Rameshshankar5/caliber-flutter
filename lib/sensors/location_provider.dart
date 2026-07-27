@@ -39,6 +39,10 @@ class SpeedSample {
     required this.rawAccuracyMps,
     required this.hasFix,
     required this.coasting,
+    required this.latitude,
+    required this.longitude,
+    required this.positionAccuracyM,
+    required this.at,
   });
 
   /// Whether the raw fix is real motion rather than receiver noise.
@@ -107,6 +111,32 @@ class SpeedSample {
   /// guess off as a reading.
   final bool coasting;
 
+  /// Where the fix put us, and how sure the receiver is of it (one sigma, in
+  /// metres; negative when it declines to say).
+  ///
+  /// The dial does not need these — but the odometer does. Speed and distance are
+  /// separate measurements, and there are conditions (a crawl below the Doppler
+  /// floor, a burst of fixes delivered late by a sleeping phone) where the
+  /// velocity solution has nothing useful to say and the ground covered between
+  /// two positions is the only honest measurement left. See [TripOdometer].
+  final double latitude;
+  final double longitude;
+  final double positionAccuracyM;
+
+  /// When the receiver made this fix — **not** when Flutter was handed it.
+  ///
+  /// These differ, and the difference is not small: with the screen off, Android
+  /// batches fixes and delivers a burst of them in one go. Timing a leg by
+  /// arrival then collapses several seconds of driving into a few milliseconds
+  /// and throws the rest away. Every duration derived from a fix must come from
+  /// here.
+  final DateTime at;
+
+  /// Whether this fix carries a position worth measuring against. A sample can
+  /// be useless for speed (no velocity lock) and still perfectly good for
+  /// distance, which is why the two are asked separately.
+  bool get hasPosition => positionAccuracyM >= 0;
+
   double get kmh => metersPerSecond * 3.6;
   double get mph => metersPerSecond * 2.2369362920544;
 }
@@ -155,7 +185,11 @@ final speedProvider = StreamProvider<SpeedSample>((ref) async* {
     intervalDuration: Duration(milliseconds: 500),
     foregroundNotificationConfig: const ForegroundNotificationConfig(
       notificationTitle: 'Caliber',
-      notificationText: 'Tracking your speed',
+      notificationText: 'Recording speed and distance',
+      // The partial wake lock is the piece that makes a locked screen work. The
+      // screen wake lock the app holds while visible is released the moment
+      // Android backgrounds it; this one keeps the CPU — and so the fix stream
+      // and the odometer folding it in — alive with the display off.
       enableWakeLock: true,
       setOngoing: true,
     ),
@@ -173,9 +207,13 @@ final speedProvider = StreamProvider<SpeedSample>((ref) async* {
     final raw = p.speed < 0 ? 0.0 : p.speed;
 
     if (!hasFix) {
-      // Nothing to filter, and nothing to claim. Do not feed a fixless sample into
-      // the filter — a run of them would drag the estimate to zero and the UI would
-      // then confidently show a stopped car.
+      // Nothing to filter, and nothing to claim about the *speed*. Do not feed a
+      // fixless sample into the filter — a run of them would drag the estimate to
+      // zero and the UI would then confidently show a stopped car.
+      //
+      // The position, though, is still carried through: a receiver with no
+      // velocity lock usually still knows where it is, and the odometer can
+      // measure ground covered from that alone.
       return SpeedSample(
         metersPerSecond: 0,
         accuracyMps: -1,
@@ -183,6 +221,10 @@ final speedProvider = StreamProvider<SpeedSample>((ref) async* {
         rawAccuracyMps: p.speedAccuracy,
         hasFix: false,
         coasting: false,
+        latitude: p.latitude,
+        longitude: p.longitude,
+        positionAccuracyM: p.accuracy,
+        at: p.timestamp,
       );
     }
 
@@ -236,6 +278,10 @@ final speedProvider = StreamProvider<SpeedSample>((ref) async* {
       rawAccuracyMps: p.speedAccuracy,
       hasFix: true,
       coasting: est.rejectedOutlier,
+      latitude: p.latitude,
+      longitude: p.longitude,
+      positionAccuracyM: p.accuracy,
+      at: p.timestamp,
     );
   });
 });

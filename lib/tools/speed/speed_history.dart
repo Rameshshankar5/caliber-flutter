@@ -97,10 +97,12 @@ class SpeedTrip {
 class SpeedHistory extends AsyncNotifier<List<SpeedTrip>> {
   static const _key = 'speed_trips_v1';
 
-  /// Keep only the last five trips, to save space. Trips are banked
-  /// automatically now, so this cap is what stops an always-on speedometer from
-  /// filling the store — the oldest simply falls off the end as a sixth arrives.
-  static const _maxTrips = 5;
+  /// How many trips to keep. Five was right when the app decided for itself what
+  /// counted as a trip and banked one every time the car sat still for five
+  /// minutes — a cap that low was mostly protection against its own guesses.
+  /// Trips are started and ended by hand now, so each one is a journey the driver
+  /// meant to record, and a fortnight of commutes should still be there.
+  static const _maxTrips = 20;
 
   @override
   Future<List<SpeedTrip>> build() => _load();

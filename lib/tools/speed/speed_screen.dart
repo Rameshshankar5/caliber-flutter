@@ -1,5 +1,5 @@
+import 'dart:async';
 import 'dart:io' show Platform;
-import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -13,6 +13,8 @@ import '../../design/tokens.dart';
 import '../../design/typography.dart';
 import '../../design/widgets/instrument.dart';
 import '../../sensors/location_provider.dart';
+import '../../sensors/trip_odometer.dart';
+import 'active_trip.dart';
 import 'gauge_painter.dart';
 import 'speed_history.dart';
 import 'speed_history_screen.dart';
@@ -66,53 +68,77 @@ class _SpeedScreenState extends ConsumerState<SpeedScreen>
   double _maxMps = 0;
   double _movingSumMps = 0;
   int _movingSamples = 0;
-  double _distanceM = 0;
 
-  /// Summed in quadrature from each leg's own velocity accuracy, so the trip
-  /// distance carries a tolerance it actually earned rather than a made-up one.
-  double _distanceVarM2 = 0;
+  /// The trip distance and its tolerance.
+  ///
+  /// A separate object rather than a running total in this class, because
+  /// working out how far a vehicle went from a stream of GPS fixes is a real
+  /// measurement problem with real failure modes — see [TripOdometer], which is
+  /// where the reasoning lives and where it can be tested without a device.
+  final TripOdometer _odometer = TripOdometer();
 
-  DateTime? _lastFixAt;
-
-  /// When the current session began. The start time a saved trip is filed under,
-  /// and the origin the speed track is measured from.
+  /// When the current recording began, or null when nothing is being recorded.
+  ///
+  /// This one field *is* the trip state. Recording used to start the moment the
+  /// app opened and end when the car had been parked five minutes, which meant
+  /// the app decided what counted as a journey and was regularly wrong about it.
+  /// Now the driver says: Start begins a trip, End banks it.
   DateTime? _sessionStartedAt;
 
-  /// The speed-over-time trace for the current session, stored in m/s against a
+  bool get _recording => _sessionStartedAt != null;
+
+  /// The speed-over-time trace for the current recording, stored in m/s against a
   /// millisecond offset from [_sessionStartedAt]. This is what a saved trip keeps
   /// and the history sparkline draws.
   final List<SpeedSamplePoint> _track = [];
 
-  /// A sliding cap — an hour of once-a-second fixes. A speedometer left running
-  /// on a dash all day must not grow this list without bound; the aggregate
-  /// stats (top/avg/distance) are banked separately and are unaffected.
+  /// A sliding cap — an hour of once-a-second fixes. A trip left recording all
+  /// day must not grow this list without bound; the aggregate stats (top / avg /
+  /// distance) are banked separately and are unaffected.
   static const _maxTrackPoints = 3600;
 
-  /// A gap this long means the fix dropped or the app was backgrounded. Whatever
-  /// happened in the interval, it was not "the last known speed, held" — so the
-  /// leg is dropped rather than fabricated.
-  static const _maxIntegrationGap = Duration(seconds: 5);
+  /// Ticks the elapsed-time readout. The fix stream already rebuilds the screen
+  /// about twice a second, but it must not be what the clock depends on — under
+  /// a bridge or in a car park the fixes stop and a frozen timer would read as a
+  /// stalled recording.
+  Timer? _clock;
 
-  /// When the vehicle last became stationary (null while it is moving). A trip is
-  /// banked automatically once this has stood for [_autoSaveIdle].
-  DateTime? _stationarySince;
+  /// How often the in-progress recording is written to disk. A long drive exists
+  /// only in memory otherwise, and a locked screen is exactly when Android is
+  /// most willing to kill the process. See [ActiveTripStore].
+  static const _snapshotEvery = Duration(seconds: 20);
+  DateTime? _lastSnapshotAt;
 
-  /// Guards against a burst of stationary fixes each firing their own save.
-  bool _autoSaving = false;
+  /// A recording found on disk at launch is picked back up if it was still being
+  /// written this recently. Older than that it is not the same journey, so it is
+  /// banked as a finished trip instead of being silently continued.
+  static const _resumeWindow = Duration(minutes: 30);
 
-  /// A sustained stop this long reads as "parked / arrived", which is the natural
-  /// end of a trip. Long enough to sit through a red light or a level crossing
-  /// without chopping one drive into several.
-  static const _autoSaveIdle = Duration(minutes: 5);
+  /// Below *both* of these, a trip is a mis-tap rather than a journey. Kept
+  /// deliberately low: the driver pressed End, so the default is to believe them.
+  static const _minSaveMeters = 20.0;
+  static const _minSaveDuration = Duration(seconds: 10);
 
-  /// Trips shorter than this are noise — a fix settling, a step to the car — and
-  /// are not worth a slot in a five-deep history.
-  static const _minTripMeters = 50.0;
+  /// Guards against a double-tap on End banking the same trip twice.
+  bool _ending = false;
 
   /// Picture-in-Picture: the controller that relays enter/exit, and whether the
   /// dial is currently floating. Android only.
   SimplePip? _pip;
   bool _inPip = false;
+
+  /// Square, not the 16:9 a PiP window defaults to.
+  ///
+  /// The instrument is a circle. Floated in a landscape window it was letterboxed
+  /// — a round dial marooned in a wide black rectangle, with the wasted thirds
+  /// either side making the whole thing read as a video player. A 1:1 window has
+  /// the dial fill it corner to corner, so what floats over Maps is the gauge and
+  /// almost nothing else.
+  ///
+  /// Android will not go rounder than this: a PiP window is a rectangle, and the
+  /// system decides how much it rounds the corners. Square is as close to a
+  /// floating circle as the platform allows.
+  static const _pipAspect = (1, 1);
 
   @override
   void initState() {
@@ -138,6 +164,11 @@ class _SpeedScreenState extends ConsumerState<SpeedScreen>
       WidgetsBinding.instance.addPostFrameCallback((_) => _askBatteryExemption());
     }
 
+    // If the process was killed mid-drive, the trip is still on disk. Pick it up
+    // before anything else touches the accumulators.
+    WidgetsBinding.instance
+        .addPostFrameCallback((_) => _restoreInterruptedTrip());
+
     // Held only while this screen is on top. A speedometer that lets the display
     // sleep at 70mph is worse than no speedometer, but an app that holds the
     // screen awake from its home page is a battery bug.
@@ -155,6 +186,10 @@ class _SpeedScreenState extends ConsumerState<SpeedScreen>
 
   @override
   void dispose() {
+    _clock?.cancel();
+    // Last chance to write the recording down. Not awaited — dispose cannot be
+    // async — but the store only has to survive the process, not this frame.
+    _snapshotNow();
     WakelockPlus.disable();
     // Hand the lock back, or every screen the user visits next inherits the
     // speedometer's freedom to rotate.
@@ -165,10 +200,17 @@ class _SpeedScreenState extends ConsumerState<SpeedScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    // No save-on-pause: the location foreground service keeps the session alive
-    // in the background and in Picture-in-Picture, so pausing is no longer a
-    // last chance to bank a trip — and saving here would split a drive in two
-    // every time the dial floats. The parked-for-5-minutes rule banks trips.
+    // Going away is not the end of a trip — the location foreground service keeps
+    // the recording running with the screen locked, which is the whole point, and
+    // banking here would chop a drive in two every time the phone went in a
+    // pocket. Only the End button ends a trip.
+    //
+    // It *is*, however, the moment the process is most likely to be killed, so
+    // the recording gets written down on the way out.
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive) {
+      _snapshotNow();
+    }
 
     // Sending the user to Settings gives us no callback; resuming is the only
     // signal that they may have changed something there. Only the states Settings
@@ -183,7 +225,7 @@ class _SpeedScreenState extends ConsumerState<SpeedScreen>
   /// support seamless auto-enter and the call can reject there.
   Future<void> _enableAutoPip() async {
     try {
-      await _pip?.setAutoPipMode();
+      await _pip?.setAutoPipMode(aspectRatio: _pipAspect);
     } catch (_) {
       // No auto-float on this OS version; the manual button still works.
     }
@@ -202,26 +244,25 @@ class _SpeedScreenState extends ConsumerState<SpeedScreen>
   /// system also does this automatically on Home via [SimplePip.setAutoPipMode].
   Future<void> _enterPip() async {
     if (!Platform.isAndroid) return;
-    await _pip?.enterPipMode();
+    await _pip?.enterPipMode(aspectRatio: _pipAspect);
   }
 
+  /// Folds one fix into the recording.
+  ///
+  /// The dial does not go through here — it reads the stream directly, so the
+  /// speedometer works whether or not a trip is being recorded. This is only the
+  /// *trip*, and outside a recording it does nothing at all.
   void _ingest(SpeedSample s) {
-    final now = DateTime.now();
-    final last = _lastFixAt;
-    _lastFixAt = now;
+    final started = _sessionStartedAt;
+    if (started == null) return;
 
-    final moving = s.isRealMotion;
-
-    // Track how long the vehicle has been still. Motion clears the timer; the
-    // first of a run of stationary fixes starts it.
-    if (moving) {
-      _stationarySince = null;
-    } else {
-      _stationarySince ??= now;
-    }
+    // Distance first, and unconditionally: the odometer takes fixes with no
+    // velocity lock too, because a position is enough to measure ground covered
+    // and refusing those is part of what made the distance read short.
+    _odometer.add(s);
 
     setState(() {
-      final started = _sessionStartedAt ??= now;
+      final moving = s.isRealMotion;
 
       if (moving) {
         if (s.metersPerSecond > _maxMps) _maxMps = s.metersPerSecond;
@@ -232,91 +273,208 @@ class _SpeedScreenState extends ConsumerState<SpeedScreen>
       // Record the trace, stationary fixes included as zero, so a saved trip shows
       // the stops as well as the motion rather than a line that teleports between
       // moving stretches.
-      _track.add(SpeedSamplePoint(
-        tMillis: now.difference(started).inMilliseconds,
-        mps: moving ? s.metersPerSecond : 0.0,
-      ));
-      if (_track.length > _maxTrackPoints) _track.removeAt(0);
-
-      if (last == null) return;
-      final gap = now.difference(last);
-      if (gap > _maxIntegrationGap || gap <= Duration.zero) return;
-
-      // A stationary phone must accumulate zero distance, not a slow creep of
-      // integrated noise up the trip odometer.
-      if (!moving) return;
-
-      final dt = gap.inMicroseconds / Duration.microsecondsPerSecond;
-      _distanceM += s.metersPerSecond * dt;
-      final legSigma = s.accuracyMps * dt;
-      _distanceVarM2 += legSigma * legSigma;
+      //
+      // Offset from the fix's own timestamp, not from now(). With the screen off
+      // these differ by however long Android sat on the batch, and a trace timed
+      // by delivery folds several seconds of driving onto one instant.
+      final t = s.at.difference(started).inMilliseconds;
+      if (t >= 0) {
+        _track.add(SpeedSamplePoint(
+          tMillis: t,
+          mps: moving ? s.metersPerSecond : 0.0,
+        ));
+        if (_track.length > _maxTrackPoints) _track.removeAt(0);
+      }
     });
 
-    // Parked long enough to call it the end of a trip: bank it and start fresh.
-    final since = _stationarySince;
-    if (!moving &&
-        since != null &&
-        now.difference(since) >= _autoSaveIdle &&
-        _hasMeaningfulTrip) {
-      _autoSaveTrip();
-    }
-  }
-
-  void _resetSession() {
-    setState(() {
-      _maxMps = 0;
-      _movingSumMps = 0;
-      _movingSamples = 0;
-      _distanceM = 0;
-      _distanceVarM2 = 0;
-      _lastFixAt = null;
-      _sessionStartedAt = null;
-      _stationarySince = null;
-      _track.clear();
-    });
+    _maybeSnapshot();
   }
 
   double? get _avgMps =>
       _movingSamples == 0 ? null : _movingSumMps / _movingSamples;
 
-  /// Whether the current session is worth keeping — enough real distance to be a
-  /// trip rather than a fix settling on the driveway.
-  bool get _hasMeaningfulTrip =>
-      _sessionStartedAt != null && _distanceM >= _minTripMeters;
+  double get _distanceM => _odometer.meters;
 
-  /// Banks the current session as a saved trip, then starts fresh. Called
-  /// automatically — once the vehicle has been parked a while, or as the app goes
-  /// to the background — never from a button. Banking then resetting is a clean
-  /// cut, so the distance can never be counted into a second trip.
-  Future<void> _autoSaveTrip() async {
-    if (_autoSaving) return;
-    final start = _sessionStartedAt;
-    if (start == null || !_hasMeaningfulTrip) return;
-    _autoSaving = true;
+  Duration get _elapsed {
+    final started = _sessionStartedAt;
+    return started == null
+        ? Duration.zero
+        : DateTime.now().difference(started);
+  }
+
+  // --- Trip lifecycle --------------------------------------------------------
+
+  void _startTrip() {
+    setState(() {
+      _sessionStartedAt = DateTime.now();
+      _maxMps = 0;
+      _movingSumMps = 0;
+      _movingSamples = 0;
+      _track.clear();
+      _odometer.reset();
+    });
+    _lastSnapshotAt = null;
+    _startClock();
+    _snapshotNow();
+  }
+
+  /// Ends the recording and banks it. There is no separate Save — ending a trip
+  /// *is* saving it, which is the only thing anyone ever wanted the old Save
+  /// button to mean.
+  Future<void> _endTrip() async {
+    if (_ending || !_recording) return;
+    _ending = true;
+    _clock?.cancel();
 
     final now = DateTime.now();
-    final trip = SpeedTrip(
-      id: start.millisecondsSinceEpoch.toString(),
-      startedAtMillis: start.millisecondsSinceEpoch,
-      durationMillis: now.difference(start).inMilliseconds,
-      maxMps: _maxMps,
-      avgMps: _avgMps ?? 0,
-      distanceM: _distanceM,
-      track: List.of(_track),
-    );
+    final trip = _snapshot(now).finish(now);
+    final keep = trip.distanceM >= _minSaveMeters ||
+        trip.duration >= _minSaveDuration;
 
-    await ref.read(speedHistoryProvider.notifier).add(trip);
-    if (!mounted) {
-      _autoSaving = false;
-      return;
+    // Stop recording synchronously, before the awaits below: a fix arriving while
+    // the store is being written must not land in a trip that has already ended.
+    setState(() => _sessionStartedAt = null);
+
+    // Released in a finally: a store that failed once must not leave the End
+    // button permanently inert for the rest of the session.
+    try {
+      if (keep) await ref.read(speedHistoryProvider.notifier).add(trip);
+      await ActiveTripStore.clear();
+    } finally {
+      _ending = false;
     }
-    _resetSession();
-    _autoSaving = false;
+
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(keep ? 'Trip saved' : 'Too short to save — discarded'),
+        duration: const Duration(seconds: 3),
+        action: keep
+            ? SnackBarAction(label: 'VIEW', onPressed: _openHistory)
+            : null,
+      ),
+    );
+  }
+
+  /// Throws the current recording away. Behind a confirmation, because unlike
+  /// every other control on this screen it destroys something the driver spent
+  /// a journey collecting.
+  Future<void> _discardTrip() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Discard this trip?'),
+        content: const Text(
+          'The recording so far will be thrown away and nothing will be saved.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Keep recording'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            style: TextButton.styleFrom(foregroundColor: AppColors.danger),
+            child: const Text('Discard'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+
+    _clock?.cancel();
+    setState(() => _sessionStartedAt = null);
+    await ActiveTripStore.clear();
+    if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(
-        content: Text('Trip saved'),
+        content: Text('Trip discarded'),
         duration: Duration(seconds: 1),
       ),
+    );
+  }
+
+  void _startClock() {
+    _clock?.cancel();
+    _clock = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted && _recording) setState(() {});
+    });
+  }
+
+  // --- Surviving the process -------------------------------------------------
+
+  ActiveTrip _snapshot(DateTime now) => ActiveTrip(
+        startedAtMillis: _sessionStartedAt!.millisecondsSinceEpoch,
+        updatedAtMillis: now.millisecondsSinceEpoch,
+        distanceM: _odometer.meters,
+        distanceVarM2: _odometer.varianceM2,
+        maxMps: _maxMps,
+        movingSumMps: _movingSumMps,
+        movingSamples: _movingSamples,
+        track: List.of(_track),
+      );
+
+  /// Writes the recording down if it has been long enough since the last time.
+  /// Called on every fix, so the throttle is what keeps this off the hot path.
+  void _maybeSnapshot() {
+    final last = _lastSnapshotAt;
+    if (last != null && DateTime.now().difference(last) < _snapshotEvery) return;
+    _snapshotNow();
+  }
+
+  void _snapshotNow() {
+    if (!_recording) return;
+    final now = DateTime.now();
+    _lastSnapshotAt = now;
+    unawaited(ActiveTripStore.save(_snapshot(now)));
+  }
+
+  /// Picks up a recording the process died in the middle of.
+  ///
+  /// Whether that is "resume" or "recover" turns on how long ago it was written.
+  /// Within [_resumeWindow] the drive is almost certainly still happening — the
+  /// phone was in a pocket, Android reclaimed the app, the user reopened it — so
+  /// it continues, accumulators and all. Older than that it is last night's
+  /// journey, and continuing it would weld two unrelated drives together; it is
+  /// banked as the finished trip it actually was.
+  Future<void> _restoreInterruptedTrip() async {
+    final saved = await ActiveTripStore.read();
+    if (saved == null || !mounted || _recording) return;
+
+    if (DateTime.now().difference(saved.updatedAt) <= _resumeWindow) {
+      setState(() {
+        _sessionStartedAt = saved.startedAt;
+        _maxMps = saved.maxMps;
+        _movingSumMps = saved.movingSumMps;
+        _movingSamples = saved.movingSamples;
+        _track
+          ..clear()
+          ..addAll(saved.track);
+      });
+      _odometer.restore(
+        meters: saved.distanceM,
+        varianceM2: saved.distanceVarM2,
+      );
+      _lastSnapshotAt = DateTime.now();
+      _startClock();
+      _toast('Resumed the trip in progress');
+      return;
+    }
+
+    final trip = saved.finish(saved.updatedAt);
+    await ActiveTripStore.clear();
+    if (trip.distanceM < _minSaveMeters &&
+        trip.duration < _minSaveDuration) {
+      return;
+    }
+    await ref.read(speedHistoryProvider.notifier).add(trip);
+    if (!mounted) return;
+    _toast('Recovered an unfinished trip and saved it');
+  }
+
+  void _toast(String message) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message), duration: const Duration(seconds: 2)),
     );
   }
 
@@ -332,9 +490,12 @@ class _SpeedScreenState extends ConsumerState<SpeedScreen>
 
     // Folded here rather than in the body builder so a sample is banked exactly
     // once, no matter how often the tree rebuilds.
+    // Every sample, not just the ones with a velocity lock: a fix that cannot say
+    // how fast we are going can still say where we are, and that is enough for
+    // the odometer. Filtering them out here is why distance used to stall.
     ref.listen(speedProvider, (_, next) {
       final s = next.value;
-      if (s == null || !s.hasFix) return;
+      if (s == null) return;
       _ingest(s);
     });
 
@@ -343,7 +504,12 @@ class _SpeedScreenState extends ConsumerState<SpeedScreen>
     // one thing worth glancing at.
     if (_inPip) {
       return Scaffold(
-        backgroundColor: Colors.transparent,
+        // Black, not the app's carbon weave. In a square window the dial reaches
+        // all four edges and only the corner slivers outside the circle are left
+        // — as texture they framed the gauge and gave the window away as a panel;
+        // as black they disappear into whatever the window is floating over, and
+        // into the corner rounding the system draws on top.
+        backgroundColor: Colors.black,
         body: Center(child: AspectRatio(aspectRatio: 1, child: _gauge())),
       );
     }
@@ -377,11 +543,15 @@ class _SpeedScreenState extends ConsumerState<SpeedScreen>
             icon: const Icon(Icons.history),
             tooltip: 'Saved trips',
           ),
-          IconButton(
-            onPressed: _resetSession,
-            icon: const Icon(Icons.restart_alt),
-            tooltip: 'Reset trip',
-          ),
+          // Only while there is something to throw away. Ending a trip saves it;
+          // this is the other, rarer intention, and it does not deserve a
+          // permanent slot beside the buttons used every drive.
+          if (_recording)
+            IconButton(
+              onPressed: _discardTrip,
+              icon: const Icon(Icons.delete_outline),
+              tooltip: 'Discard trip',
+            ),
           IconButton(
             onPressed: _openSettings,
             icon: const Icon(Icons.tune),
@@ -513,6 +683,34 @@ class _SpeedScreenState extends ConsumerState<SpeedScreen>
               ),
             ),
           ),
+
+        // Start / end, in the corner. The cluster gives up as little space as it
+        // can get away with — but a trip you cannot end without rotating the
+        // phone back is a trip you end at the wrong moment.
+        Positioned(
+          bottom: Space.lg,
+          right: Space.xl,
+          child: Row(
+            children: [
+              if (_recording) ...[
+                Text(_fmtDuration(_elapsed), style: ReadoutText.medium),
+                const SizedBox(width: Space.md),
+              ],
+              FloatingActionButton.small(
+                onPressed: _recording ? _endTrip : _startTrip,
+                backgroundColor:
+                    _recording ? AppColors.danger : AppColors.accent,
+                foregroundColor: _recording
+                    ? AppColors.textPrimary
+                    : AppColors.background,
+                tooltip: _recording ? 'End trip and save' : 'Start trip',
+                child: Icon(
+                  _recording ? Icons.stop_rounded : Icons.play_arrow_rounded,
+                ),
+              ),
+            ],
+          ),
+        ),
       ],
     );
   }
@@ -557,6 +755,9 @@ class _SpeedScreenState extends ConsumerState<SpeedScreen>
         ),
         const SizedBox(height: Space.lg),
 
+        _tripControl(),
+        const SizedBox(height: Space.lg),
+
         SegmentedButton<_SpeedUnit>(
           segments: const [
             ButtonSegment(value: _SpeedUnit.kmh, label: Text('km/h')),
@@ -597,13 +798,11 @@ class _SpeedScreenState extends ConsumerState<SpeedScreen>
                     : '--',
                 unit: _unit.distanceLabel,
                 color: AppColors.success,
-                // Integrated speed inherits the receiver's velocity error, leg by
-                // leg. Showing the distance without it would present a figure that
-                // is quietly the least trustworthy number on the screen.
+                // Distance inherits the error of whichever measurement each leg
+                // was taken from. Showing it without that would present a figure
+                // that is quietly the least trustworthy number on the screen.
                 sigma: _distanceM > 0
-                    ? _unit
-                        .distance(math.sqrt(_distanceVarM2))
-                        .toStringAsFixed(2)
+                    ? _unit.distance(_odometer.sigmaM).toStringAsFixed(2)
                     : null,
               ),
             ),
@@ -613,8 +812,84 @@ class _SpeedScreenState extends ConsumerState<SpeedScreen>
     );
   }
 
+  /// Start, or end-and-save. The only two things the driver has to decide.
+  ///
+  /// One full-width control rather than a pair, because at any moment exactly one
+  /// of them is a legal move, and showing a disabled twin next to it would just
+  /// be asking the driver to read before pressing.
+  Widget _tripControl() {
+    if (!_recording) {
+      return SizedBox(
+        height: 56,
+        child: FilledButton.icon(
+          onPressed: _startTrip,
+          icon: const Icon(Icons.play_arrow_rounded, size: 26),
+          label: const Text('START TRIP'),
+          style: FilledButton.styleFrom(
+            backgroundColor: AppColors.accent,
+            foregroundColor: AppColors.background,
+            textStyle: const TextStyle(
+              fontFamily: AppFonts.ui,
+              fontSize: 15,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 1.0,
+            ),
+          ),
+        ),
+      );
+    }
+
+    return InstrumentPanel(
+      padding: const EdgeInsets.all(Space.lg),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              const _RecordingDot(),
+              const SizedBox(width: Space.sm),
+              Text('RECORDING', style: kOverline.copyWith(color: AppColors.danger)),
+              const Spacer(),
+              // Tabular figures, so a ticking clock does not shuffle sideways.
+              Text(_fmtDuration(_elapsed), style: ReadoutText.medium),
+            ],
+          ),
+          const SizedBox(height: Space.lg),
+          SizedBox(
+            width: double.infinity,
+            height: 52,
+            child: FilledButton.icon(
+              onPressed: _endTrip,
+              icon: const Icon(Icons.stop_rounded, size: 24),
+              label: const Text('END TRIP & SAVE'),
+              style: FilledButton.styleFrom(
+                backgroundColor: AppColors.danger,
+                foregroundColor: AppColors.textPrimary,
+                textStyle: const TextStyle(
+                  fontFamily: AppFonts.ui,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 1.0,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   static String _fmt(double v) =>
       v >= 100 ? v.toStringAsFixed(0) : v.toStringAsFixed(1);
+
+  /// `h:mm:ss`, dropping the hours until there are some. A trip clock that reads
+  /// `0:04:12` for the first hour of every drive spends most of its width on a
+  /// zero.
+  static String _fmtDuration(Duration d) {
+    final h = d.inHours;
+    final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
+    final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
+    return h > 0 ? '$h:$m:$s' : '$m:$s';
+  }
 
   Future<void> _openSettings() async {
     await showModalBottomSheet<void>(
@@ -628,6 +903,48 @@ class _SpeedScreenState extends ConsumerState<SpeedScreen>
           _fullScale = scale;
           _limit = limit;
         }),
+      ),
+    );
+  }
+}
+
+/// The pulsing red dot beside RECORDING.
+///
+/// Motion rather than colour, because the one thing a driver must be able to
+/// establish at a glance is whether the trip is running, and a static red dot is
+/// indistinguishable from a decorative one.
+class _RecordingDot extends StatefulWidget {
+  const _RecordingDot();
+
+  @override
+  State<_RecordingDot> createState() => _RecordingDotState();
+}
+
+class _RecordingDotState extends State<_RecordingDot>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _c = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 900),
+  )..repeat(reverse: true);
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FadeTransition(
+      // Never all the way out: a dot that vanishes reads as a rendering fault.
+      opacity: Tween(begin: 0.35, end: 1.0).animate(_c),
+      child: Container(
+        width: 10,
+        height: 10,
+        decoration: const BoxDecoration(
+          color: AppColors.danger,
+          shape: BoxShape.circle,
+        ),
       ),
     );
   }
